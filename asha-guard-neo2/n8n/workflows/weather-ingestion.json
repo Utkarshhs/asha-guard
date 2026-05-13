@@ -1,0 +1,341 @@
+{
+  "name": "Weather Data Ingestion",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.openweathermap.org/data/2.5/weather",
+        "options": {
+          "qs": {
+            "q": "Delhi,IN",
+            "appid": "={{ $credentials.openWeatherApi.apiKey }}",
+            "units": "metric"
+          }
+        }
+      },
+      "name": "Get Current Weather",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        460,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://api.openweathermap.org/data/2.5/forecast",
+        "options": {
+          "qs": {
+            "q": "Delhi,IN",
+            "appid": "={{ $credentials.openWeatherApi.apiKey }}",
+            "units": "metric",
+            "cnt": 40
+          }
+        }
+      },
+      "name": "Get Weather Forecast",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        460,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Process weather data\nconst currentWeather = $input.first().json;\nconst forecast = $input.last().json;\n\n// Extract relevant data\nconst processedData = {\n  location: {\n    name: currentWeather.name,\n    latitude: currentWeather.coord.lat,\n    longitude: currentWeather.coord.lon\n  },\n  current: {\n    temperature: currentWeather.main.temp,\n    humidity: currentWeather.main.humidity,\n    pressure: currentWeather.main.pressure,\n    rainfall: currentWeather.rain ? currentWeather.rain['1h'] || 0 : 0,\n    wind_speed: currentWeather.wind.speed,\n    wind_direction: currentWeather.wind.deg,\n    visibility: currentWeather.visibility,\n    timestamp: new Date().toISOString()\n  },\n  forecast: forecast.list.map(item => ({\n    timestamp: new Date(item.dt * 1000).toISOString(),\n    temperature: item.main.temp,\n    humidity: item.main.humidity,\n    pressure: item.main.pressure,\n    rainfall: item.rain ? item.rain['3h'] || 0 : 0,\n    wind_speed: item.wind.speed,\n    wind_direction: item.wind.deg\n  })),\n  metadata: {\n    ingestion_time: new Date().toISOString(),\n    source: 'openweathermap',\n    api_version: '2.5'\n  }\n};\n\nreturn { json: processedData };"
+      },
+      "name": "Process Weather Data",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        680,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "historical_weather",
+        "columns": "latitude, longitude, temperature, humidity, pressure, rainfall, wind_speed, wind_direction, visibility, timestamp",
+        "additionalFields": {
+          "returnRows": true
+        }
+      },
+      "name": "Store to Supabase",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        900,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "http://localhost:5000/api/forecast/update",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}"
+      },
+      "name": "Update ML Model",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        900,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Check for flood risk conditions\nconst data = $input.first().json;\nconst current = data.current;\nconst forecast = data.forecast;\n\n// Calculate 24-hour rainfall total\nconst next24h = forecast.filter(item => {\n  const itemTime = new Date(item.timestamp);\n  const now = new Date();\n  const hoursDiff = (itemTime - now) / (1000 * 60 * 60);\n  return hoursDiff >= 0 && hoursDiff <= 24;\n});\n\nconst totalRainfall24h = next24h.reduce((sum, item) => sum + item.rainfall, 0);\nconst currentRainfall = current.rainfall;\n\n// Flood risk assessment\nlet floodRisk = 'LOW';\nif (totalRainfall24h > 100 || currentRainfall > 50) {\n  floodRisk = 'CRITICAL';\n} else if (totalRainfall24h > 50 || currentRainfall > 25) {\n  floodRisk = 'HIGH';\n} else if (totalRainfall24h > 25 || currentRainfall > 10) {\n  floodRisk = 'MEDIUM';\n}\n\nconst alertData = {\n  location: data.location,\n  current_conditions: current,\n  forecast_24h: {\n    total_rainfall: totalRainfall24h,\n    max_rainfall: Math.max(...next24h.map(item => item.rainfall))\n  },\n  flood_risk: floodRisk,\n  alert_generated: new Date().toISOString(),\n  metadata: {\n    rainfall_thresholds: {\n      low: 10,\n      medium: 25,\n      high: 50,\n      critical: 100\n    }\n  }\n};\n\nreturn { json: alertData };"
+      },
+      "name": "Assess Flood Risk",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "insert",
+        "table": "flood_alerts",
+        "columns": "location_name, latitude, longitude, flood_risk, current_rainfall, forecast_rainfall_24h, alert_generated",
+        "additionalFields": {
+          "returnRows": true
+        }
+      },
+      "name": "Store Flood Alert",
+      "type": "n8n-nodes-base.supabase",
+      "typeVersion": 1,
+      "position": [
+        1340,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "1a1b2c3d",
+              "leftValue": "={{ $json.flood_risk }}",
+              "rightValue": "HIGH",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Check High Risk",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "url": "http://localhost:5000/api/alerts/broadcast",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ $json }}"
+      },
+      "name": "Send Alert to Backend",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        1780,
+        280
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate notification message\nconst alert = $input.first().json;\n\nconst message = {\n  title: `🚨 ${alert.flood_risk} Flood Risk Alert`,\n  body: `${alert.location.name}: ${alert.forecast_24h.total_rainfall}mm rainfall expected in 24h. Current: ${alert.current_conditions.rainfall}mm.`,\n  data: {\n    type: 'flood_alert',\n    location: alert.location,\n    risk_level: alert.flood_risk,\n    timestamp: alert.alert_generated\n  },\n  priority: alert.flood_risk === 'CRITICAL' ? 'high' : 'normal'\n};\n\nreturn { json: message };"
+      },
+      "name": "Format Notification",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1780,
+        440
+      ]
+    },
+    {
+      "parameters": {
+        "url": "https://fcm.googleapis.com/fcm/send",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "key={{ $credentials.fcm.serverKey }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "{\n  \"notification\": {{ $json }},\n  \"to\": \"/topics/ashaguard_alerts\"\n}"
+      },
+      "name": "Send Push Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 3,
+      "position": [
+        2000,
+        360
+      ]
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Get Current Weather",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Get Weather Forecast",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Current Weather": {
+      "main": [
+        [
+          {
+            "node": "Process Weather Data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Weather Forecast": {
+      "main": [
+        [
+          {
+            "node": "Process Weather Data",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Process Weather Data": {
+      "main": [
+        [
+          {
+            "node": "Store to Supabase",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Update ML Model",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Assess Flood Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Assess Flood Risk": {
+      "main": [
+        [
+          {
+            "node": "Store Flood Alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Check High Risk",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check High Risk": {
+      "main": [
+        [
+          {
+            "node": "Send Alert to Backend",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Format Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Format Notification": {
+      "main": [
+        [
+          {
+            "node": "Send Push Notification",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "createdAt": "2024-05-13T02:36:00.000Z",
+      "updatedAt": "2024-05-13T02:36:00.000Z",
+      "id": "1"
+    }
+  ],
+  "triggerCount": 1,
+  "updatedAt": "2024-05-13T02:36:00.000Z",
+  "versionId": "1"
+}
